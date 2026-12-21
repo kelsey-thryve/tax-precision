@@ -1243,6 +1243,14 @@ function extractEmailText(msg) {
   return `From: ${get("From")}\nDate: ${get("Date")}\nSubject: ${get("Subject")}\n\n${body}`.slice(0, 6000);
 }
 
+// One place to change when a Claude model is retired:
+// https://platform.claude.com/docs/en/about-claude/model-deprecations
+const CLAUDE_MODEL = "claude-sonnet-5-6";
+// Replies can start with "thinking" blocks, so pick out the text blocks rather than the first one.
+function claudeText(data) {
+  return (data.content || []).filter(b => b.type === "text").map(b => b.text).join("");
+}
+
 async function classifyEmailForLedger(emailText) {
   const today = new Date().toISOString().slice(0, 10);
   try {
@@ -1255,15 +1263,16 @@ async function classifyEmailForLedger(emailText) {
         "anthropic-dangerous-direct-browser-access": "true"
       },
       body: JSON.stringify({
-        model: "claude-sonnet-4-5",
-        max_tokens: 512,
+        model: CLAUDE_MODEL,
+        max_tokens: 4000,
+        output_config: { effort: "low" },
         system: GMAIL_SCAN_PROMPT.replace("{{TODAY}}", today),
         messages: [{ role: "user", content: emailText }]
       })
     });
     if (!resp.ok) return null;
     const data = await resp.json();
-    const text = (data.content && data.content[0] && data.content[0].text) || "";
+    const text = claudeText(data);
     const m = text.match(/\{[\s\S]*\}/);
     return m ? JSON.parse(m[0]) : null;
   } catch (e) {
@@ -2348,6 +2357,7 @@ Output format — STRICT. Reply with a fenced JSON code block first, then option
 Rules:
 - "type" is "expense" or "income".
 - Currency is NZD.
+- You can only ADD entries. You cannot edit or delete existing ones. If asked to change or remove an entry, do not log anything for it; tell the user to use the pencil icon in the Tax Ledger.
 - For trips: category="Travel", deductible_pct=100, claimable="Pending". Estimate one-way driving distance in km from the addresses. Compute amount = distance_km × {{MILEAGE_RATE}}. Put the route, estimated km, and rate in "notes".
 - For receipt/invoice attachments (photo or PDF): extract merchant→description, total→amount, date. Pick the best category. Default deductible_pct=100 unless clearly mixed-use (meals=50, home utilities=15).
 - For income: deductible_pct can be 0, claimable can be null. "gst_applicable" only matters for income — set it true when the income is from a New Zealand client/source (GST is charged, amount is treated as GST-inclusive at 15%), and false for overseas/international income, which is zero-rated and cannot be claimed against for GST purposes. If the country of the client/payer isn't clear, ask, or default to true only when there's a clear NZ indicator (NZD invoice to a NZ business, NZ address, etc.) — otherwise default to false.
@@ -2683,7 +2693,8 @@ async function sendMessage() {
 
 async function callClaude(apiKey) {
   // Build message array from history (last 20 messages to keep context tight)
-  const recent = chatHistory.slice(-20);
+  // Skip user messages that never got a reply (the request failed), so they aren't logged later by surprise
+  const recent = chatHistory.slice(-20).filter((m, i, all) => !(m.role === "user" && all[i + 1]?.role === "user"));
   const messages = recent.map(m => {
     if (m.role === "user") {
       const content = [];
@@ -2708,8 +2719,9 @@ async function callClaude(apiKey) {
       "anthropic-dangerous-direct-browser-access": "true"
     },
     body: JSON.stringify({
-      model: "claude-sonnet-4-5",
-      max_tokens: 2048,
+      model: CLAUDE_MODEL,
+      max_tokens: 16000,
+      output_config: { effort: "medium" },
       system: buildSystemPrompt(),
       messages
     })
@@ -2720,7 +2732,9 @@ async function callClaude(apiKey) {
     throw new Error("API " + resp.status + ": " + errText.slice(0, 300));
   }
   const data = await resp.json();
-  return data.content?.[0]?.text || "";
+  if (data.stop_reason === "refusal") throw new Error("Claude declined that message. Try rewording it.");
+  if (data.stop_reason === "max_tokens") throw new Error("That was too long to finish in one go. Try sending fewer entries at a time.");
+  return claudeText(data);
 }
 
 function parseClaudeReply(text) {
